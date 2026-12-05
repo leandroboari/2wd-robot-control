@@ -2,8 +2,8 @@
 #include <Arduino.h>
 #include <esp_arduino_version.h>
 
-// Um canal da ponte H L298N, com o PWM aplicado diretamente nos pinos IN
-// (ENA/ENB ficam com o jumper, sempre habilitados).
+// Um canal da ponte H MX1508, com o PWM aplicado diretamente nos pinos IN
+// (a MX1508 não tem pinos de habilitação).
 //
 //   Frente: INa = PWM, INb = 0
 //   Ré:     INa = 0,   INb = PWM

@@ -9,7 +9,11 @@
 // Lei de controle (em cascata):
 //   velCmd = velRef + kpos·(posRef - pos) + correção_de_sincronismo
 //   pwm    = feedforward(velCmd) + PID(velCmd - vel)
-//   feedforward(v) = zona_morta + kff·|v|
+//
+// O feedforward vem da curva PWM x velocidade medida pela calibração (ou de
+// uma reta, antes de calibrar). Com a roda parada, o PWM sobe em rampa até
+// vencer o atrito estático, que é maior que o de movimento. A caminho do alvo,
+// a roda nunca desce abaixo da menor velocidade que o motor sustenta.
 //
 // O PWM fica restrito ao sentido do deslocamento: se a roda passar do ponto,
 // ela freia em vez de inverter. Isso mantém o encoder de canal único contando
@@ -22,8 +26,9 @@ class Wheel {
   void reset();
   void readSensors();
 
-  void control(float posRef, float velRef, float velCorrection, int8_t moveDir,
-               const Params& p, float dt);
+  // targetPos: posição final do deslocamento (mm).
+  void control(float posRef, float velRef, float velCorrection, float targetPos,
+               int8_t moveDir, const Params& p, float dt);
   void openLoop(int pwm);
   void brake();
 
@@ -31,8 +36,12 @@ class Wheel {
   float vel() const { return vel_; }
   float velCmd() const { return velCmd_; }
   int pwm() const { return motor_.pwm(); }
+  bool stalled() const;
 
  private:
+  float feedforward(float speed, const Params& p) const;
+  float minSpeed(const Params& p) const;
+
   int index_;
   Motor& motor_;
   Encoder& encoder_;
@@ -40,4 +49,8 @@ class Wheel {
   float pos_ = 0;
   float vel_ = 0;
   float velCmd_ = 0;
+  long lastTicks_ = 0;
+  uint32_t lastMoveMs_ = 0;
+  bool stallBoostActive_ = false;
+  uint32_t stallBoostStartMs_ = 0;
 };

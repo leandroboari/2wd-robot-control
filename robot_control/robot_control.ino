@@ -1,7 +1,7 @@
 // =============================================================================
 // Robô 2WD - controle de deslocamento com partida e parada suaves
 //
-// Hardware: ESP32, ponte H dupla L298N, 2 motores DC 5 V com redução e
+// Hardware: ESP32, ponte H dupla MX1508, 2 motores DC 5 V com redução e
 // 2 encoders ópticos com discos de 20 furos.
 //
 // Abra o Monitor Serial a 115200 baud (fim de linha: "Nova linha") e digite

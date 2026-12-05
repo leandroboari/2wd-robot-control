@@ -51,9 +51,8 @@ void Robot::update() {
     case Mode::Settling: {
       posRef_ = profile_.distance();
       velRef_ = 0;
-      float errL = (posRef_ - left_.pos()) * moveDir_;
-      float errR = (posRef_ - right_.pos()) * moveDir_;
-      bool done = errL <= params.toleranceMm && errR <= params.toleranceMm;
+      bool done = posRef_ - progress(LEFT) <= params.toleranceMm &&
+                  posRef_ - progress(RIGHT) <= params.toleranceMm;
       bool timedOut = millis() - settleStartMs_ > SETTLE_TIMEOUT_MS;
       if (done || timedOut) {
         finishMove(timedOut && !done);
@@ -71,23 +70,29 @@ void Robot::update() {
   log();
 }
 
-void Robot::runClosedLoop(float dt, bool settling) {
-  // Sincronismo: se uma roda está à frente da outra, ela desacelera e a outra
-  // acelera, mantendo o robô em linha reta.
-  float diff = left_.pos() - right_.pos();
-  float corrL = -params.kSync * diff;
-  float corrR = params.kSync * diff;
+// Quanto a roda já avançou no seu próprio sentido de giro (mm, positivo).
+float Robot::progress(int w) {
+  return wheelDir_[w] * wheel(w).pos();
+}
 
-  // Na acomodação, cada roda que já chegou fica freada.
-  if (settling && (posRef_ - left_.pos()) * moveDir_ <= params.toleranceMm) {
-    left_.brake();
-  } else {
-    left_.control(posRef_, velRef_, corrL, moveDir_, params, dt);
-  }
-  if (settling && (posRef_ - right_.pos()) * moveDir_ <= params.toleranceMm) {
-    right_.brake();
-  } else {
-    right_.control(posRef_, velRef_, corrR, moveDir_, params, dt);
+void Robot::runClosedLoop(float dt, bool settling) {
+  // Sincronismo: se uma roda avançou mais que a outra, ela desacelera e a
+  // outra acelera. Em linha reta, mantém o robô reto; no giro, mantém o
+  // centro do giro no lugar.
+  float diff = progress(LEFT) - progress(RIGHT);
+  float corr[2] = {-params.kSync * diff, params.kSync * diff};
+
+  for (int w = 0; w < 2; w++) {
+    Wheel& wh = wheel(w);
+    int8_t d = wheelDir_[w];
+    // Na acomodação, cada roda que já chegou fica freada.
+    if (settling && posRef_ - progress(w) <= params.toleranceMm) {
+      wh.brake();
+    } else {
+      // O perfil é calculado em "avanço" (positivo); cada roda o recebe no
+      // seu sentido de giro.
+      wh.control(d * posRef_, d * velRef_, d * corr[w], d * profile_.distance(), d, params, dt);
+    }
   }
 }
 
@@ -95,28 +100,58 @@ void Robot::runClosedLoop(float dt, bool settling) {
 // Comandos
 // ---------------------------------------------------------------------------
 
-void Robot::move(float distanceMm) {
-  if (fabsf(distanceMm) <= params.toleranceMm) {
-    Serial.println(F("Distancia menor que a tolerancia, nada a fazer."));
-    return;
-  }
-
+void Robot::startMotion(float arcMm, int8_t dirLeft, int8_t dirRight) {
   left_.reset();
   right_.reset();
-  moveDir_ = distanceMm > 0 ? 1 : -1;
-  profile_.plan(distanceMm, params.vMax, params.accel, params.shape);
+  wheelDir_[LEFT] = dirLeft;
+  wheelDir_[RIGHT] = dirRight;
+  profile_.plan(arcMm, params.vMax, params.accel, params.shape);
   posRef_ = 0;
   velRef_ = 0;
   moveStartMs_ = millis();
   lastLogMs_ = 0;
   mode_ = Mode::Moving;
+  if (logMode == LogMode::Csv) {
+    Serial.println(F("t_ms,ref_mm,esq_mm,dir_mm,vref,vesq,vdir,vcmd_esq,vcmd_dir,pwm_esq,pwm_dir"));
+  }
+}
+
+void Robot::move(float distanceMm) {
+  if (fabsf(distanceMm) <= params.toleranceMm) {
+    Serial.println(F("Distancia menor que a tolerancia, nada a fazer."));
+    return;
+  }
+  int8_t dir = distanceMm > 0 ? 1 : -1;
+  motion_ = Motion::Straight;
+  startMotion(fabsf(distanceMm), dir, dir);
 
   if (logMode == LogMode::Off) {
     Serial.printf("Movendo %.1f cm, perfil %s, pico %.1f cm/s, duracao prevista %.2f s\n",
                   distanceMm / 10, profileShapeName(params.shape),
                   profile_.peakSpeed() / 10, profile_.duration());
-  } else if (logMode == LogMode::Csv) {
-    Serial.println(F("t_ms,ref_mm,esq_mm,dir_mm,vref,vesq,vdir,vcmd_esq,vcmd_dir,pwm_esq,pwm_dir"));
+  }
+}
+
+void Robot::turn(float degrees) {
+  // Giro no próprio eixo: as rodas giram em sentidos opostos e cada uma
+  // percorre um arco de raio igual à metade da distância entre as rodas.
+  float arcMm = fabsf(degrees) * DEG_TO_RAD * params.trackMm / 2;
+  if (arcMm <= params.toleranceMm) {
+    Serial.printf("Angulo pequeno demais: o minimo e cerca de %.0f graus.\n",
+                  params.toleranceMm / (params.trackMm / 2) * RAD_TO_DEG);
+    return;
+  }
+  // Positivo = direita (horário): roda esquerda para frente, direita para trás.
+  int8_t dir = degrees > 0 ? 1 : -1;
+  motion_ = Motion::Turn;
+  turnDeg_ = degrees;
+  startMotion(arcMm, dir, -dir);
+
+  if (logMode == LogMode::Off) {
+    Serial.printf("Girando %.1f graus para a %s (arco de %.1f cm por roda), pico %.1f cm/s, "
+                  "duracao prevista %.2f s\n",
+                  fabsf(degrees), degrees > 0 ? "direita" : "esquerda", arcMm / 10,
+                  profile_.peakSpeed() / 10, profile_.duration());
   }
 }
 
@@ -126,13 +161,25 @@ void Robot::finishMove(bool timedOut) {
   mode_ = Mode::Idle;
 
   float target = profile_.distance();
+  float pl = progress(LEFT);
+  float pr = progress(RIGHT);
   float elapsed = (millis() - moveStartMs_) * 1e-3f;
+  const char* note = timedOut ? " (tempo esgotado)" : "";
+
   // A inércia ainda pode avançar um pouco depois do freio: confira com "st".
-  Serial.printf("Concluido%s em %.2f s | alvo %.1f cm | esq %.1f cm (erro %+.1f mm) | "
-                "dir %.1f cm (erro %+.1f mm)\n",
-                timedOut ? " (tempo esgotado)" : "", elapsed, target / 10,
-                left_.pos() / 10, left_.pos() - target,
-                right_.pos() / 10, right_.pos() - target);
+  if (motion_ == Motion::Turn) {
+    // Ângulo estimado pelos encoders: arco médio / raio.
+    float angle = (pl + pr) / 2 / (params.trackMm / 2) * RAD_TO_DEG;
+    Serial.printf("Giro concluido%s em %.2f s | alvo %.1f graus | encoders: %.1f graus | "
+                  "esq %.1f cm, dir %.1f cm (alvo %.1f cm)\n",
+                  note, elapsed, fabsf(turnDeg_), angle, pl / 10, pr / 10, target / 10);
+  } else {
+    float sign = wheelDir_[LEFT];
+    Serial.printf("Concluido%s em %.2f s | alvo %.1f cm | esq %.1f cm (erro %+.1f mm) | "
+                  "dir %.1f cm (erro %+.1f mm)\n",
+                  note, elapsed, sign * target / 10, sign * pl / 10, pl - target,
+                  sign * pr / 10, pr - target);
+  }
 }
 
 void Robot::stop() {
@@ -147,6 +194,7 @@ void Robot::openLoop(int pwmLeft, int pwmRight) {
   right_.reset();
   left_.openLoop(pwmLeft);
   right_.openLoop(pwmRight);
+  wheelDir_[LEFT] = wheelDir_[RIGHT] = 1;
   posRef_ = 0;
   velRef_ = 0;
   moveStartMs_ = millis();
@@ -173,28 +221,27 @@ void Robot::printStatus() {
 
 // ---------------------------------------------------------------------------
 // Calibração do feedforward (robô suspenso, rodas livres)
-//
-// Aplica degraus de PWM, mede a velocidade de regime de cada roda e ajusta
-// por mínimos quadrados a reta  PWM = zona_morta + kff · velocidade.
 // ---------------------------------------------------------------------------
 
-int Robot::calPwmAt(int i) const {
-  int pwm = (i + 1) * CAL_STEP;
-  return pwm > PWM_MAX ? PWM_MAX : pwm;
+void Robot::calApplyPwm(int pwm) {
+  calPwmNow_ = pwm;
+  calSamples_ = 0;
+  calSum_[LEFT] = calSum_[RIGHT] = 0;
+  calStepStartMs_ = millis();
+  left_.openLoop(pwm);
+  right_.openLoop(pwm);
 }
 
 void Robot::calibrate() {
   left_.reset();
   right_.reset();
-  calIndex_ = 0;
-  calSamples_ = 0;
-  calSum_[LEFT] = calSum_[RIGHT] = 0;
-  calStepStartMs_ = millis();
-  left_.openLoop(calPwmAt(0));
-  right_.openLoop(calPwmAt(0));
+  calRisingPhase_ = true;
+  calStart_[LEFT] = calStart_[RIGHT] = 0;
+  calCount_ = 0;
   mode_ = Mode::Calibrating;
   Serial.println(F("Calibrando: deixe as rodas livres (robo suspenso). 's' cancela."));
-  Serial.println(F("pwm, v_esq (mm/s), v_dir (mm/s)"));
+  Serial.println(F("Fase 1, subida (partida a partir do repouso): pwm, v_esq, v_dir (mm/s)"));
+  calApplyPwm(CAL_STEP);
 }
 
 void Robot::updateCalibration() {
@@ -209,22 +256,39 @@ void Robot::updateCalibration() {
   }
 
   int n = calSamples_ > 0 ? calSamples_ : 1;
-  calPwm_[calIndex_] = calPwmAt(calIndex_);
-  calSpeed_[LEFT][calIndex_] = calSum_[LEFT] / n;
-  calSpeed_[RIGHT][calIndex_] = calSum_[RIGHT] / n;
-  Serial.printf("%d, %.1f, %.1f\n", calPwm_[calIndex_], calSpeed_[LEFT][calIndex_],
-                calSpeed_[RIGHT][calIndex_]);
+  float v[2] = {calSum_[LEFT] / n, calSum_[RIGHT] / n};
+  Serial.printf("%d, %.1f, %.1f\n", calPwmNow_, v[LEFT], v[RIGHT]);
 
-  calIndex_++;
-  if (calIndex_ >= CAL_POINTS) {
-    finishCalibration();
+  if (calRisingPhase_) {
+    for (int w = 0; w < 2; w++) {
+      if (calStart_[w] == 0 && v[w] >= CAL_MIN_SPEED) calStart_[w] = calPwmNow_;
+    }
+    bool bothStarted = calStart_[LEFT] > 0 && calStart_[RIGHT] > 0;
+    if (bothStarted || calPwmNow_ >= PWM_MAX) {
+      calRisingPhase_ = false;
+      Serial.println(F("Fase 2, descida (roda ja girando): pwm, v_esq, v_dir (mm/s)"));
+      calApplyPwm(PWM_MAX);
+    } else {
+      calApplyPwm(min(calPwmNow_ + CAL_STEP, PWM_MAX));
+    }
     return;
   }
-  calSamples_ = 0;
-  calSum_[LEFT] = calSum_[RIGHT] = 0;
-  calStepStartMs_ = millis();
-  left_.openLoop(calPwmAt(calIndex_));
-  right_.openLoop(calPwmAt(calIndex_));
+
+  if (calCount_ < FF_TABLE_SIZE) {
+    calPwm_[calCount_] = calPwmNow_;
+    calSpeed_[LEFT][calCount_] = v[LEFT];
+    calSpeed_[RIGHT][calCount_] = v[RIGHT];
+    calCount_++;
+  }
+
+  // O primeiro degrau desce de PWM_MAX (1023) para 992, alinhado ao passo.
+  int next = (calPwmNow_ == PWM_MAX ? (PWM_MAX + 1) : calPwmNow_) - CAL_STEP;
+  bool bothStopped = v[LEFT] < CAL_MIN_SPEED && v[RIGHT] < CAL_MIN_SPEED;
+  if (bothStopped || next < CAL_STEP || calCount_ >= FF_TABLE_SIZE) {
+    finishCalibration();
+  } else {
+    calApplyPwm(next);
+  }
 }
 
 void Robot::finishCalibration() {
@@ -233,41 +297,50 @@ void Robot::finishCalibration() {
   mode_ = Mode::Idle;
 
   static const char* names[] = {"esquerda", "direita"};
-  const float minSpeed = 20.0f;  // abaixo disso a roda é considerada parada
+  bool anyApplied = false;
 
   for (int w = 0; w < 2; w++) {
-    // Regressão linear de PWM em função da velocidade, só com a roda girando.
-    float sv = 0, sp = 0, svv = 0, svp = 0;
-    int n = 0;
-    int firstMoving = -1;
-    for (int i = 0; i < CAL_POINTS; i++) {
+    // Monta a tabela em ordem crescente de velocidade (a descida mediu do
+    // PWM maior para o menor). Pontos fora de ordem, por ruído, são ignorados.
+    FeedforwardTable t;
+    t.n = 0;
+    for (int i = calCount_ - 1; i >= 0; i--) {
       float v = calSpeed_[w][i];
-      if (v < minSpeed) continue;
-      if (firstMoving < 0) firstMoving = calPwm_[i];
-      sv += v;
-      sp += calPwm_[i];
-      svv += v * v;
-      svp += v * calPwm_[i];
-      n++;
+      if (v < CAL_MIN_SPEED) continue;
+      if (t.n > 0 && v <= t.speed[t.n - 1]) continue;
+      t.speed[t.n] = v;
+      t.pwm[t.n] = calPwm_[i];
+      t.n++;
     }
-    float den = n * svv - sv * sv;
-    if (n < 3 || den <= 0) {
-      Serial.printf("Roda %s: dados insuficientes (a roda girou? encoder ligado?)\n", names[w]);
+
+    if (t.n < 3 || calStart_[w] == 0) {
+      Serial.printf("Roda %s: dados insuficientes (a roda girou? encoder ligado?). "
+                    "Mantidos os valores anteriores.\n", names[w]);
       continue;
     }
-    float kff = (n * svp - sv * sp) / den;
-    float dz = (sp - kff * sv) / n;
-    if (kff <= 0 || dz < 0) {
-      Serial.printf("Roda %s: ajuste inconsistente (kff=%.3f dz=%.0f), mantido o anterior\n",
-                    names[w], kff, dz);
-      continue;
-    }
-    params.kff[w] = kff;
-    params.deadzone[w] = dz;
-    Serial.printf("Roda %s: comecou a girar com PWM %d | kff=%.3f dz=%.0f | vel. max ~%.0f mm/s\n",
-                  names[w], firstMoving, kff, dz, calSpeed_[w][CAL_POINTS - 1]);
+
+    params.ffTable[w] = t;
+    params.startPwm[w] = calStart_[w];
+    params.deadzone[w] = t.pwm[0];
+    anyApplied = true;
+    Serial.printf("Roda %s: parte com PWM %.0f | mantem girando ate PWM %.0f (%.0f mm/s) | "
+                  "vel. max %.0f mm/s | %d pontos na tabela\n",
+                  names[w], calStart_[w], t.pwm[0], t.speed[0], t.speed[t.n - 1], t.n);
   }
-  Serial.println(F("Valores aplicados. Use 'save' para guardar na flash."));
+
+  if (anyApplied) {
+    Serial.println(F("Valores aplicados. Use 'save' para guardar na flash e 'ff' para ver as tabelas."));
+  }
+  float vMaxBoth = 0;
+  if (params.ffTable[LEFT].n >= 2 && params.ffTable[RIGHT].n >= 2) {
+    vMaxBoth = min(params.ffTable[LEFT].speed[params.ffTable[LEFT].n - 1],
+                   params.ffTable[RIGHT].speed[params.ffTable[RIGHT].n - 1]);
+  }
+  if (vMaxBoth > 0 && params.vMax > 0.8f * vMaxBoth) {
+    Serial.printf("Dica: a velocidade maxima (%.0f mm/s) esta perto do limite dos motores "
+                  "(%.0f mm/s). Deixe folga para a correcao, por exemplo: v %.0f (cm/s)\n",
+                  params.vMax, vMaxBoth, 0.07f * vMaxBoth);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -284,18 +357,20 @@ void Robot::log() {
 
   switch (logMode) {
     case LogMode::Position:
-      Serial.printf("ref:%.1f,esq:%.1f,dir:%.1f\n", posRef_, left_.pos(), right_.pos());
+      Serial.printf("ref:%.1f,esq:%.1f,dir:%.1f\n", posRef_, progress(LEFT), progress(RIGHT));
       break;
     case LogMode::Speed:
-      Serial.printf("vref:%.1f,vesq:%.1f,vdir:%.1f\n", velRef_, left_.vel(), right_.vel());
+      Serial.printf("vref:%.1f,vesq:%.1f,vdir:%.1f\n", velRef_, wheelDir_[LEFT] * left_.vel(),
+                    wheelDir_[RIGHT] * right_.vel());
       break;
     case LogMode::Pwm:
       Serial.printf("pwm_esq:%d,pwm_dir:%d\n", left_.pwm(), right_.pwm());
       break;
     case LogMode::Csv:
       Serial.printf("%lu,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%d\n",
-                    (unsigned long)(now - moveStartMs_), posRef_, left_.pos(), right_.pos(),
-                    velRef_, left_.vel(), right_.vel(), left_.velCmd(), right_.velCmd(),
+                    (unsigned long)(now - moveStartMs_), posRef_, progress(LEFT), progress(RIGHT),
+                    velRef_, wheelDir_[LEFT] * left_.vel(), wheelDir_[RIGHT] * right_.vel(),
+                    wheelDir_[LEFT] * left_.velCmd(), wheelDir_[RIGHT] * right_.velCmd(),
                     left_.pwm(), right_.pwm());
       break;
     case LogMode::Off:

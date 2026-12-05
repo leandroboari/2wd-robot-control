@@ -11,6 +11,8 @@ void commandsPrintHelp() {
       "Movimento\n"
       "  f <cm>            anda para frente\n"
       "  r <cm>            anda de re\n"
+      "  gd <graus>        gira no proprio eixo para a direita (horario)\n"
+      "  ge <graus>        gira no proprio eixo para a esquerda (anti-horario)\n"
       "  s                 para (freia)\n"
       "Perfil de velocidade\n"
       "  perfil <0|1|2>    0=degrau (sem suavizacao) 1=trapezio 2=curva-s\n"
@@ -20,12 +22,15 @@ void commandsPrintHelp() {
       "  kp|ki|kd <valor>  PID de velocidade\n"
       "  kpos <valor>      malha de posicao\n"
       "  ksync <valor>     sincronismo entre as rodas\n"
-      "  kff <esq> [dir]   feedforward (PWM por mm/s)\n"
-      "  dz <esq> [dir]    zona morta (PWM minimo)\n"
+      "  kff <esq> [dir]   feedforward em reta (PWM por mm/s); descarta a tabela\n"
+      "  dz <esq> [dir]    zona morta da reta (PWM minimo); descarta a tabela\n"
+      "  partida <e> [d]   PWM para tirar a roda da inercia\n"
+      "  ff                mostra as tabelas de feedforward calibradas\n"
       "  tol <mm>          tolerancia de chegada\n"
+      "  bitola <mm>       distancia entre os centros das rodas (giro)\n"
       "Testes\n"
       "  pwm <esq> [dir]   malha aberta, -1023..1023 ('s' para parar)\n"
-      "  cal               calibra kff e zona morta (robo suspenso)\n"
+      "  cal               mede a curva PWM x velocidade de cada roda (robo suspenso)\n"
       "  st                estado e encoders\n"
       "  zero              zera os encoders\n"
       "  log <0..4>        0=off 1=posicao 2=velocidade 3=pwm 4=csv\n"
@@ -63,6 +68,16 @@ static void execute(Robot& robot, char* text) {
     float mm = fabsf(v1) * 10;
     robot.move(cmd[0] == 'f' ? mm : -mm);
 
+  } else if (!strcmp(cmd, "gd") || !strcmp(cmd, "ge")) {
+    if (!has1) { Serial.println(F("Uso: gd <graus> ou ge <graus>")); return; }
+    requireIdle(robot);
+    robot.turn(cmd[1] == 'd' ? fabsf(v1) : -fabsf(v1));
+
+  } else if (!strcmp(cmd, "bitola")) {
+    if (!has1 || v1 <= 0) { Serial.println(F("Uso: bitola <mm>")); return; }
+    p.trackMm = v1;
+    Serial.printf("Distancia entre as rodas: %.1f mm\n", v1);
+
   } else if (!strcmp(cmd, "s")) {
     robot.stop();
 
@@ -92,12 +107,19 @@ static void execute(Robot& robot, char* text) {
     else p.toleranceMm = v1;
     Serial.printf("%s = %.4f\n", cmd, v1);
 
-  } else if (!strcmp(cmd, "kff") || !strcmp(cmd, "dz")) {
+  } else if (!strcmp(cmd, "kff") || !strcmp(cmd, "dz") || !strcmp(cmd, "partida")) {
     if (!has1 || v1 < 0) { Serial.printf("Uso: %s <esq> [dir]\n", cmd); return; }
-    float* target = !strcmp(cmd, "kff") ? p.kff : p.deadzone;
+    float* target = !strcmp(cmd, "kff") ? p.kff : !strcmp(cmd, "dz") ? p.deadzone : p.startPwm;
     target[LEFT] = v1;
     target[RIGHT] = has2 ? v2 : v1;
     Serial.printf("%s: esq=%.3f dir=%.3f\n", cmd, target[LEFT], target[RIGHT]);
+    if (strcmp(cmd, "partida") && (p.ffTable[LEFT].n || p.ffTable[RIGHT].n)) {
+      p.ffTable[LEFT].n = p.ffTable[RIGHT].n = 0;
+      Serial.println(F("Tabelas calibradas descartadas: o feedforward agora e a reta kff/dz."));
+    }
+
+  } else if (!strcmp(cmd, "ff")) {
+    paramsPrintTables(p);
 
   } else if (!strcmp(cmd, "pwm")) {
     if (!has1) { Serial.println(F("Uso: pwm <esq> [dir]")); return; }
