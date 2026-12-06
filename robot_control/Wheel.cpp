@@ -36,15 +36,13 @@ void Wheel::readSensors() {
 void Wheel::control(float posRef, float velRef, float velCorrection, float targetPos,
                     int8_t moveDir, const Params& p, float dt) {
   encoder_.setDirection(moveDir);
+  currentDir_ = moveDir;
 
   // Chegou ao alvo (dentro da tolerância) ou passou dele: freia, em qualquer
   // fase do movimento. Sem isso, se a roda chega antes do fim do perfil, a
   // referência ainda positiva a leva até a contagem seguinte.
   if ((targetPos - pos_) * moveDir <= p.toleranceMm) {
-    velCmd_ = 0;
-    pid_.reset();
-    stallBoostActive_ = false;
-    motor_.brake();
+    brake();
     return;
   }
 
@@ -56,15 +54,41 @@ void Wheel::control(float posRef, float velRef, float velCorrection, float targe
   // devagar até a referência alcançá-la.
   float vMin = minSpeed(p);
   if (vCmd * moveDir < vMin) vCmd = moveDir * vMin;
-  velCmd_ = vCmd;
 
   if (fabsf(vCmd) < 1.0f) {  // só sem calibração (vMin = 0)
-    pid_.reset();
-    stallBoostActive_ = false;
-    motor_.brake();
+    brake();
     return;
   }
+  drive(vCmd, moveDir, p, dt);
+}
 
+void Wheel::controlSpeed(float speed, const Params& p, float dt) {
+  if (fabsf(speed) < 1.0f) {
+    brake();
+    return;
+  }
+  int8_t dir = speed > 0 ? 1 : -1;
+
+  // O encoder de canal único não sabe o sentido de giro: para inverter, a
+  // roda primeiro para por completo, e só então gira no outro sentido.
+  if (dir != currentDir_) {
+    if (!stalled()) {
+      brake();
+      return;
+    }
+    currentDir_ = dir;
+  }
+  encoder_.setDirection(dir);
+
+  // Abaixo da menor velocidade sustentada, o motor pararia.
+  float vMin = minSpeed(p);
+  if (fabsf(speed) < vMin) speed = dir * vMin;
+  drive(speed, dir, p, dt);
+}
+
+// Aplica o PWM para a roda seguir a velocidade vCmd (com sinal) no sentido dir.
+void Wheel::drive(float vCmd, int8_t dir, const Params& p, float dt) {
+  velCmd_ = vCmd;
   float ffAbs = feedforward(fabsf(vCmd), p);
 
   // Partida: com a roda parada, o PWM sobe em rampa a partir de 85% do PWM de
@@ -81,16 +105,16 @@ void Wheel::control(float posRef, float velRef, float velCorrection, float targe
     stallBoostActive_ = false;
   }
 
-  // A caminho do alvo, o PID não pode baixar o PWM até a roda parar.
+  // Em movimento, o PID não pode baixar o PWM até a roda parar.
   float minOut = p.deadzone[index_];
   pid_.setGains(p.kp, p.ki, p.kd);
-  if (moveDir > 0) {
+  if (dir > 0) {
     pid_.setOutputLimits(minOut, PWM_MAX);
   } else {
     pid_.setOutputLimits(-PWM_MAX, -minOut);
   }
 
-  int out = lroundf(pid_.update(vCmd - vel_, dt, moveDir * ffAbs));
+  int out = lroundf(pid_.update(vCmd - vel_, dt, dir * ffAbs));
   if (out == 0) {
     motor_.brake();
   } else {
@@ -123,7 +147,10 @@ float Wheel::feedforward(float speed, const Params& p) const {
 
 void Wheel::openLoop(int pwm) {
   velCmd_ = 0;
-  if (pwm != 0) encoder_.setDirection(pwm > 0 ? 1 : -1);
+  if (pwm != 0) {
+    currentDir_ = pwm > 0 ? 1 : -1;
+    encoder_.setDirection(currentDir_);
+  }
   motor_.setPwm(pwm);
 }
 

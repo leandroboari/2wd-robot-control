@@ -29,6 +29,8 @@ class Wheel {
   // targetPos: posição final do deslocamento (mm).
   void control(float posRef, float velRef, float velCorrection, float targetPos,
                int8_t moveDir, const Params& p, float dt);
+  // Modo velocidade (joystick): segue "speed" (mm/s, com sinal).
+  void controlSpeed(float speed, const Params& p, float dt);
   void openLoop(int pwm);
   void brake();
 
@@ -41,6 +43,7 @@ class Wheel {
  private:
   float feedforward(float speed, const Params& p) const;
   float minSpeed(const Params& p) const;
+  void drive(float vCmd, int8_t dir, const Params& p, float dt);
 
   int index_;
   Motor& motor_;
@@ -51,6 +54,7 @@ class Wheel {
   float velCmd_ = 0;
   long lastTicks_ = 0;
   uint32_t lastMoveMs_ = 0;
+  int8_t currentDir_ = 1;
   bool stallBoostActive_ = false;
   uint32_t stallBoostStartMs_ = 0;
 };

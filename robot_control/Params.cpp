@@ -5,6 +5,7 @@
 
 // Mude este número se alterar a struct Params, para descartar dados antigos.
 static constexpr uint32_t PARAMS_VERSION = 3;
+static_assert(DEFAULT_FF_POINTS <= FF_TABLE_SIZE, "tabela padrao maior que FF_TABLE_SIZE");
 static const char* NVS_NAMESPACE = "robot2wd";
 
 void paramsDefaults(Params& p) {
@@ -16,12 +17,19 @@ void paramsDefaults(Params& p) {
   p.kd = DEFAULT_KD;
   p.kPos = DEFAULT_KPOS;
   p.kSync = DEFAULT_KSYNC;
-  for (int i = 0; i < 2; i++) {
-    p.kff[i] = DEFAULT_KFF;
-    p.deadzone[i] = DEFAULT_DEADZONE;
-    p.startPwm[i] = DEFAULT_START_PWM;
-    p.ffTable[i].n = 0;
+  const float* speeds[2] = {DEFAULT_FF_SPEED_LEFT, DEFAULT_FF_SPEED_RIGHT};
+  for (int w = 0; w < 2; w++) {
+    p.kff[w] = DEFAULT_KFF;
+    p.deadzone[w] = DEFAULT_DEADZONE;
+    FeedforwardTable& t = p.ffTable[w];
+    t.n = DEFAULT_FF_POINTS;
+    for (int i = 0; i < DEFAULT_FF_POINTS; i++) {
+      t.speed[i] = speeds[w][i];
+      t.pwm[i] = DEFAULT_FF_PWM[i];
+    }
   }
+  p.startPwm[LEFT] = DEFAULT_START_PWM_LEFT;
+  p.startPwm[RIGHT] = DEFAULT_START_PWM_RIGHT;
   p.toleranceMm = DEFAULT_TOLERANCE_MM;
   p.trackMm = DEFAULT_TRACK_MM;
 }

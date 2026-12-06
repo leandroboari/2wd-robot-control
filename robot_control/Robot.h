@@ -5,6 +5,7 @@
 #include "Params.h"
 #include "Wheel.h"
 #include "config.h"
+#include <Arduino.h>
 
 enum class LogMode : uint8_t {
   Off = 0,
@@ -21,9 +22,21 @@ class Robot {
   void begin();
   void update();  // chamar no loop(); roda o controle no período fixo
 
-  void move(float distanceMm);
-  void turn(float degrees);  // no próprio eixo; positivo = direita (horário)
+  bool move(float distanceMm);
+  bool turn(float degrees);  // no próprio eixo; positivo = direita (horário)
   void stop();
+
+  // Joystick: x (giro, + = direita) e y (frente, + = frente) entre -1 e 1;
+  // maxSpeed em mm/s. Sem novos comandos por JOY_TIMEOUT_MS, o robô para.
+  bool joystick(float x, float y, float maxSpeed);
+
+  // Itinerário: uma linha por passo, "f <mm>" (negativo = ré) ou
+  // "g <graus>" (positivo = direita). Retorna o número de passos, ou -1.
+  int startItinerary(const String& text);
+
+  // Estado em JSON, para a interface web.
+  String statusJson();
+
   void openLoop(int pwmLeft, int pwmRight);
   void calibrate();
   void zeroEncoders();
@@ -34,7 +47,7 @@ class Robot {
   LogMode logMode = LogMode::Off;
 
  private:
-  enum class Mode : uint8_t { Idle, Moving, Settling, OpenLoop, Calibrating };
+  enum class Mode : uint8_t { Idle, Moving, Settling, OpenLoop, Calibrating, Joystick };
   enum class Motion : uint8_t { Straight, Turn };
 
   void startMotion(float arcMm, int8_t dirLeft, int8_t dirRight);
@@ -42,6 +55,8 @@ class Robot {
   Wheel& wheel(int w) { return w == LEFT ? left_ : right_; }
 
   void runClosedLoop(float dt, bool settling);
+  void updateJoystick(float dt);
+  void updateItinerary();
   void finishMove(bool timedOut);
   void updateCalibration();
   void finishCalibration();
@@ -65,6 +80,30 @@ class Robot {
   uint32_t moveStartMs_ = 0;
   uint32_t settleStartMs_ = 0;
   uint32_t lastLogMs_ = 0;
+
+  // Joystick
+  float joyX_ = 0, joyY_ = 0, joyMaxSpeed_ = 0;
+  float joyCmd_[2] = {0, 0};  // velocidade comandada após a rampa (mm/s)
+  bool joyReversing_ = false;
+  uint32_t lastJoyMs_ = 0;
+  int joyCount_ = 0;           // diagnóstico: comandos no último segundo
+  uint32_t joyMaxGapMs_ = 0;   // diagnóstico: maior intervalo entre comandos
+  uint32_t joyReportMs_ = 0;
+
+  // Itinerário
+  static constexpr int MAX_STEPS = 40;
+  struct Step {
+    char type;    // 'f' = deslocamento (mm), 'g' = giro (graus)
+    float value;
+  };
+  Step steps_[MAX_STEPS];
+  float stepResult_[MAX_STEPS];  // medido pelos encoders (mm ou graus)
+  int stepCount_ = 0;
+  int stepIndex_ = 0;   // próximo passo a iniciar
+  int stepsDone_ = 0;
+  bool itinRunning_ = false;
+  uint32_t nextStepMs_ = 0;
+  float lastResult_ = 0;
 
   // Calibração: degraus de PWM em malha aberta.
   //   Fase 1 (subida): aumenta o PWM a partir do repouso até cada roda girar,
